@@ -620,6 +620,7 @@ canvas { max-height: 220px !important; }
 .toggle-switch.on .toggle-knob { transform: translateX(20px); }
 
 
+.btn-clear-selection {
   background: rgba(255,255,255,.15); color: #fff; border: 1px solid rgba(255,255,255,.25);
   border-radius: var(--radius-sm); padding: 8px 14px;
   font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
@@ -627,7 +628,7 @@ canvas { max-height: 220px !important; }
 }
 .btn-clear-selection:hover { background: rgba(255,255,255,.25); }
 
-/* Nostalgia section */
+/* Nostalgia + Recommendations shared grid */
 .nostalgia-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 16px;
 }
@@ -645,6 +646,23 @@ canvas { max-height: 220px !important; }
 }
 .nostalgia-name { font-size: 12px; font-weight: 600; color: var(--text); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nostalgia-artist { font-size: 11px; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Recommendation badge on nostalgia-style cards */
+.rec-badge {
+  display: inline-block; font-size: 9px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .7px; padding: 2px 6px; border-radius: 4px; margin-bottom: 4px;
+}
+.rec-badge-heard { background: rgba(200,169,110,.15); color: var(--accent2); }
+.rec-badge-new   { background: var(--bg3); color: var(--text4); }
+
+/* Genre tags row inside recommendation cards */
+.rec-genres {
+  display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px;
+}
+.rec-genre-tag {
+  font-size: 9px; color: var(--text4); background: var(--bg2);
+  border-radius: 3px; padding: 1px 5px; white-space: nowrap;
+}
 
 /* To Listen checkbox on album cards */
 .album-card { position: relative; }
@@ -766,7 +784,7 @@ canvas { max-height: 220px !important; }
     <button class="btn-primary" onclick="initDashboard()">Open Dashboard →</button>
     <div id="setup-error"></div>
   </div>
-  <div style="font-size:11px;color:var(--text4);letter-spacing:1px;text-transform:uppercase">v1.3.0</div>
+  <div style="font-size:11px;color:var(--text4);letter-spacing:1px;text-transform:uppercase">v1.4.0</div>
 </div>
 
 <!-- ─── DASHBOARD ─── -->
@@ -963,6 +981,7 @@ let STATE = {
   gapsLoaded: false,
   toListenSet: new Set(),    // keys of albums in To Listen list
   toListenItems: {},         // key -> { artist, album, coverUrl } for display
+  tasteProfile: null,        // { tags: [{name, weight}], lastBuilt }
 };
 
 /* ══════════════════════════════════════════════
@@ -1010,8 +1029,10 @@ const STALE_MINUTES = {
   '12month': 1440,  // 1 day
   'overall': 1440,  // 1 day
   'yearly': 1440,   // 1 day
-  'wrapped': 10080, // 1 week (past years never change)
+  'wrapped': 10080,     // 1 week (past years never change)
   'user': 60,
+  'taste': 10080,       // 1 week — taste profile rarely changes
+  'discoveries': 1440,  // 1 day — new discovery pool
 };
 
 function isStale(key, period = 'overall') {
@@ -1245,6 +1266,9 @@ function refreshCurrentPage() {
     loadThisWeek();
   } else if (p === 'gaps') {
     STATE.gapsLoaded = false;
+    try { localStorage.removeItem(cacheKey('taste')); } catch(e) {}
+    try { localStorage.removeItem(cacheKey('discoveries')); } catch(e) {}
+    STATE.tasteProfile = null;
     loadGaps();
   }
 }
@@ -2409,6 +2433,11 @@ function buildDiscoverGapsHTML(unplayed, rarelyPlayed, nostalgiaAlbums) {
     <span style="font-size:12px;color:var(--text4)">Filter by format</span>
   </div>`;
 
+  // Build taste profile tag pills for the recommendations header
+  const tasteTagsHtml = STATE.tasteProfile?.tags?.slice(0, 6).map(t =>
+    `<span class="rec-genre-tag">${escHtml(t.name)}</span>`
+  ).join('') || '';
+
   return `
     <!-- 1. My Current Selection -->
     <div class="discover-card" style="margin-bottom:20px">
@@ -2419,7 +2448,39 @@ function buildDiscoverGapsHTML(unplayed, rarelyPlayed, nostalgiaAlbums) {
       <div id="discover-selection"></div>
     </div>
 
-    <!-- 2. Nostalgia -->
+    <!-- 2. Recommended for you -->
+    <div class="discover-card" style="margin-bottom:20px">
+      <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:4px">
+        <div class="discover-card-title">Recommended for you</div>
+      </div>
+      ${tasteTagsHtml ? `<div class="rec-genres" style="margin-bottom:14px">${tasteTagsHtml}</div>` : ''}
+
+      <!-- 2a. Heard but not owned -->
+      <div style="margin-bottom:24px">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:6px">
+          <div style="font-size:13px;font-weight:600;color:var(--text2)">Heard it, don't own it</div>
+          <button class="btn-sm" onclick="refreshHeardNotOwned()" style="font-size:11px;padding:4px 10px">More ↻</button>
+        </div>
+        <div style="font-size:12px;color:var(--text3);margin-bottom:12px">Albums you've scrobbled but never added to your collection</div>
+        <div class="nostalgia-grid" id="heard-not-owned-grid">
+          <div style="color:var(--text4);font-size:13px;padding:8px 0;grid-column:1/-1">Loading…</div>
+        </div>
+      </div>
+
+      <!-- 2b. New discoveries -->
+      <div>
+        <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:6px">
+          <div style="font-size:13px;font-weight:600;color:var(--text2)">New discoveries</div>
+          <button class="btn-sm" onclick="refreshDiscoveries()" style="font-size:11px;padding:4px 10px">More ↻</button>
+        </div>
+        <div style="font-size:12px;color:var(--text3);margin-bottom:12px">Albums you've never heard, matched to your genres and favourite artists</div>
+        <div class="nostalgia-grid" id="new-discoveries-grid">
+          <div style="color:var(--text4);font-size:13px;padding:8px 0;grid-column:1/-1">Loading…</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. Nostalgia -->
     <div class="discover-card" style="margin-bottom:20px">
       <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:4px">
         <div class="discover-card-title">Nostalgia</div>
@@ -2431,7 +2492,7 @@ function buildDiscoverGapsHTML(unplayed, rarelyPlayed, nostalgiaAlbums) {
       </div>
     </div>
 
-    <!-- 3 & 4: Owned sections with per-section format filter -->
+    <!-- 4 & 5: Owned sections with per-section format filter -->
     <div class="discover-grid">
       <div class="discover-card gaps-card" id="gaps-card-unplayed">
         <div class="discover-card-title">Owned but never played <span class="gaps-section-count">${unplayed.length}</span></div>
@@ -2450,6 +2511,12 @@ function buildDiscoverGapsHTML(unplayed, rarelyPlayed, nostalgiaAlbums) {
 
 let _nostalgiaPool = [];
 let _nostalgiaShown = new Set(); // keys shown in the current batch — excluded from next More click
+
+// Recommendation pools
+let _heardNotOwnedPool = [];
+let _heardNotOwnedShown = new Set();
+let _discoveriesPool = [];
+let _discoveriesShown = new Set();
 
 function renderNostalgiaItems(items) {
   if (!items.length) return '<div style="color:var(--text4);font-size:13px;padding:8px 0">Not enough historical data yet.</div>';
@@ -2481,6 +2548,51 @@ function refreshNostalgia() {
   if (el) el.innerHTML = renderNostalgiaItems(picked);
 }
 
+function renderRecommendationItems(items, badgeClass, badgeLabel) {
+  if (!items.length) return '<div style="color:var(--text4);font-size:13px;padding:8px 0;grid-column:1/-1">No recommendations found.</div>';
+  return items.map(a => {
+    const img = a.coverUrl || '';
+    const genreHtml = a.genres?.length
+      ? `<div class="rec-genres">${a.genres.slice(0,2).map(g => `<span class="rec-genre-tag">${escHtml(g)}</span>`).join('')}</div>`
+      : '';
+    return `<div class="nostalgia-card" onclick="openAlbumDetail('${escHtml(a.artist||'').replace(/'/g,"&#39;")}','${escHtml(a.album||'').replace(/'/g,"&#39;")}')">
+      ${img
+        ? `<img class="nostalgia-cover" src="${escHtml(img)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">`
+        : ''}
+      <div class="nostalgia-cover-placeholder" ${img ? 'style="display:none"' : ''}>💿</div>
+      <span class="rec-badge ${badgeClass}">${badgeLabel}</span>
+      <div class="nostalgia-name">${escHtml(a.album||'')}</div>
+      <div class="nostalgia-artist">${escHtml(a.artist||'')}</div>
+      ${genreHtml}
+    </div>`;
+  }).join('');
+}
+
+function _pickBatch(pool, shownSet, n = 5) {
+  let candidates = pool.filter(a => !shownSet.has(`${a.artist}::${a.album}`));
+  if (candidates.length < n) {
+    shownSet.clear();
+    candidates = pool;
+  }
+  const picked = [...candidates].sort(() => Math.random() - 0.5).slice(0, n);
+  picked.forEach(a => shownSet.add(`${a.artist}::${a.album}`));
+  return picked;
+}
+
+function refreshHeardNotOwned() {
+  if (!_heardNotOwnedPool.length) return;
+  const picked = _pickBatch(_heardNotOwnedPool, _heardNotOwnedShown);
+  const el = document.getElementById('heard-not-owned-grid');
+  if (el) el.innerHTML = renderRecommendationItems(picked, 'rec-badge-heard', 'Heard it');
+}
+
+function refreshDiscoveries() {
+  if (!_discoveriesPool.length) return;
+  const picked = _pickBatch(_discoveriesPool, _discoveriesShown);
+  const el = document.getElementById('new-discoveries-grid');
+  if (el) el.innerHTML = renderRecommendationItems(picked, 'rec-badge-new', 'New');
+}
+
 function filterGaps() {
   // Both format dropdowns sync together
   const fmt1 = (document.getElementById('gaps-filter-format')?.value   || '').toLowerCase();
@@ -2500,6 +2612,221 @@ function filterGaps() {
     const visible = card.querySelectorAll('.gaps-filterable:not([style*="none"])').length;
     countEl.textContent = visible;
   });
+}
+
+/* ─── TASTE PROFILE ─── */
+// Build a weighted genre profile from top artists' tags.
+// Returns [{ name, weight }] sorted by weight descending.
+async function buildTasteProfile() {
+  // Check cache first (7-day TTL)
+  const cached = cLoad('taste');
+  if (cached && !isStale('taste', 'taste') && cached.tags?.length) {
+    STATE.tasteProfile = cached;
+    return cached;
+  }
+
+  // Need top artists — fetch if not loaded
+  if (!STATE.topArtists.length) {
+    const ta = await lfm('user.getTopArtists', { period: 'overall', limit: 100 });
+    STATE.topArtists = lfmArr(ta.topartists?.artist);
+  }
+
+  const artists = STATE.topArtists.slice(0, 25);
+  const tagWeights = {};
+  const total = artists.length;
+
+  // Blocklist — meta-tags that aren't real genres
+  const BLOCKLIST = new Set([
+    'seen live','favorites','favourite','favourite albums','albums i own',
+    'love','best','classic','amazing','awesome','great','beautiful','perfect',
+    'under 2000 listeners','all','music','various','albums'
+  ]);
+
+  for (let i = 0; i < total; i++) {
+    const a = artists[i];
+    const artistWeight = 1 / (i + 1); // rank-based weight (1, 0.5, 0.33…)
+    showSyncBar(`Building taste profile… ${i + 1} / ${total}`, 5 + Math.round(40 * i / total));
+    try {
+      const tagData = await lfm('artist.getTopTags', { artist: a.name });
+      const tags = lfmArr(tagData?.toptags?.tag).slice(0, 5); // top 5 tags per artist
+      tags.forEach((t, ti) => {
+        const tagName = (t.name || '').toLowerCase().trim();
+        if (!tagName || BLOCKLIST.has(tagName)) return;
+        const tagWeight = 1 / (ti + 1); // rank-based weight within artist
+        tagWeights[tagName] = (tagWeights[tagName] || 0) + artistWeight * tagWeight;
+      });
+    } catch(e) { /* skip failed artist */ }
+    if (i < total - 1) await sleep(100);
+  }
+
+  // Sort and normalise
+  const sortedTags = Object.entries(tagWeights)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 15)
+    .map(([name, weight]) => ({ name, weight }));
+
+  const profile = { tags: sortedTags, lastUpdated: Date.now() };
+  cSave('taste', profile);
+  STATE.tasteProfile = profile;
+  return profile;
+}
+
+/* ─── HEARD BUT NOT OWNED ─── */
+async function buildHeardNotOwned(nostalgiaKeySet) {
+  // Source: all-time top albums (up to 500), min 5 plays
+  let source = STATE.topAlbumsAllTime;
+  if (source.length < 200) {
+    try {
+      const big = await lfm('user.getTopAlbums', { period: 'overall', limit: 500 });
+      source = lfmArr(big.topalbums?.album);
+    } catch(e) {}
+  }
+
+  // Build collection key set for fast exclusion
+  const collectionKeys = new Set(STATE.collection.map(a =>
+    `${(a.artist||'').toLowerCase()}::${normaliseAlbumName(a.album||'').toLowerCase()}`
+  ));
+
+  const candidates = source.filter(a => {
+    const plays = parseInt(a.playcount || 0);
+    if (plays < 5) return false;
+    const k = albumKey(a);
+    // Exclude if in collection or already in nostalgia pool
+    if (collectionKeys.has(k) || nostalgiaKeySet.has(k)) return false;
+    return true;
+  }).slice(0, 50); // top 50 pool
+
+  // Fetch covers
+  _heardNotOwnedPool = await Promise.all(candidates.map(async a => {
+    const artist = a.artist?.name || a.artist || '';
+    const album  = a.name || '';
+    const img = lfmArr(a.image).find(im => im.size === 'large')?.['#text']
+             || await fetchCoverArt(artist, album);
+    return { artist, album, coverUrl: img || '', plays: parseInt(a.playcount || 0) };
+  }));
+  _heardNotOwnedShown = new Set();
+}
+
+/* ─── NEW DISCOVERIES ─── */
+async function buildNewDiscoveries(tasteProfile) {
+  // Check cache
+  const cached = cLoad('discoveries');
+  if (cached && !isStale('discoveries', 'discoveries') && cached.pool?.length) {
+    _discoveriesPool = cached.pool;
+    _discoveriesShown = new Set();
+    return;
+  }
+
+  // Build sets for exclusion: all-time scrobbles + collection
+  const scrobbledKeys = new Set(STATE.topAlbumsAllTime.map(albumKey));
+  const collectionKeys = new Set(STATE.collection.map(a =>
+    `${(a.artist||'').toLowerCase()}::${normaliseAlbumName(a.album||'').toLowerCase()}`
+  ));
+  // Top artists set to detect "known" artists
+  const knownArtistNames = new Set(STATE.topArtists.slice(0, 100).map(a => (a.name||'').toLowerCase()));
+
+  const topTags  = tasteProfile.tags.slice(0, 8);
+  const topArtists = STATE.topArtists.slice(0, 10);
+
+  const candidateMap = {}; // key -> { artist, album, score, genres }
+
+  function addCandidate(artist, album, score, genres) {
+    const k = `${artist.toLowerCase()}::${normaliseAlbumName(album).toLowerCase()}`;
+    if (scrobbledKeys.has(k) || collectionKeys.has(k)) return;
+    if (!candidateMap[k]) {
+      candidateMap[k] = { artist, album, score, genres: [...genres] };
+    } else {
+      // Accumulate score from multiple signals; merge genre hints
+      candidateMap[k].score += score;
+      genres.forEach(g => { if (!candidateMap[k].genres.includes(g)) candidateMap[k].genres.push(g); });
+    }
+  }
+
+  const totalSteps = topTags.length + topArtists.length;
+  let step = 0;
+
+  // --- Signal 1: genre-first via tag.getTopAlbums ---
+  for (const tag of topTags) {
+    showSyncBar(`Exploring genre "${tag.name}"…`, 45 + Math.round(35 * step / totalSteps));
+    step++;
+    try {
+      const tagData = await lfm('tag.getTopAlbums', { tag: tag.name, limit: 50 });
+      const albums = lfmArr(tagData?.topalbums?.album);
+      albums.forEach((a, i) => {
+        const artist = a.artist?.name || a.artist || '';
+        const album  = a.name || '';
+        if (!artist || !album) return;
+        // Score: tag weight × position weight (higher ranked albums score more)
+        const score = tag.weight * (1 / (i + 1));
+        addCandidate(artist, album, score, [tag.name]);
+      });
+    } catch(e) {}
+    await sleep(100);
+  }
+
+  // --- Signal 2: similar artists via artist.getSimilar ---
+  const novelArtistAlbums = {}; // artist -> [albums]
+  for (const artist of topArtists) {
+    showSyncBar(`Finding artists similar to ${artist.name}…`, 45 + Math.round(35 * step / totalSteps));
+    step++;
+    try {
+      const simData = await lfm('artist.getSimilar', { artist: artist.name, limit: 30 });
+      const simArtists = lfmArr(simData?.similarartists?.artist)
+        .filter(sa => !knownArtistNames.has((sa.name||'').toLowerCase()))
+        .slice(0, 20);
+
+      for (const sa of simArtists) {
+        if (!novelArtistAlbums[sa.name]) {
+          novelArtistAlbums[sa.name] = { match: parseFloat(sa.match || 0) };
+        }
+      }
+    } catch(e) {}
+    await sleep(100);
+  }
+
+  // Fetch top albums for up to 30 novel similar artists
+  const novelArtistList = Object.entries(novelArtistAlbums)
+    .sort((a, b) => b[1].match - a[1].match)
+    .slice(0, 30)
+    .map(([name, meta]) => ({ name, match: meta.match }));
+
+  for (const sa of novelArtistList) {
+    showSyncBar(`Getting albums by ${sa.name}…`, 80 + Math.round(15 * novelArtistList.indexOf(sa) / novelArtistList.length));
+    try {
+      const albData = await lfm('artist.getTopAlbums', { artist: sa.name, limit: 5 });
+      const albums = lfmArr(albData?.topalbums?.album);
+      albums.forEach((a, i) => {
+        const album = a.name || '';
+        if (!album) return;
+        // Score: similarity match × position weight
+        const score = sa.match * (1 / (i + 1)) * 0.5; // scale down vs genre signal
+        addCandidate(sa.name, album, score, []);
+      });
+    } catch(e) {}
+    await sleep(100);
+  }
+
+  // Sort candidates by score, take top 50 as pool, fetch covers
+  const sorted = Object.values(candidateMap)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 50);
+
+  showSyncBar('Fetching covers for discoveries…', 95);
+  const poolWithCovers = await Promise.all(sorted.map(async c => {
+    const img = await fetchCoverArt(c.artist, c.album);
+    return { ...c, coverUrl: img || '' };
+  }));
+
+  _discoveriesPool = poolWithCovers;
+  _discoveriesShown = new Set();
+
+  // Cache pool (without covers as they may be large, but they're in COVER_CACHE already)
+  try {
+    cSave('discoveries', {
+      pool: poolWithCovers.map(c => ({ ...c, coverUrl: '' })), // don't cache img URLs
+      lastUpdated: Date.now()
+    });
+  } catch(e) {}
 }
 
 async function loadGaps() {
@@ -2526,10 +2853,9 @@ async function loadGaps() {
     const rarelyPlayed = withPlays.slice(0, Math.ceil(withPlays.length * 0.2));
 
     // 3. Nostalgia pool — fetch top 500 all-time for a wider candidate set
-    showSyncBar('Building nostalgia pool…', 60);
+    showSyncBar('Building nostalgia pool…', 55);
     let nostalgiaSource = STATE.topAlbumsAllTime;
     if (nostalgiaSource.length < 500) {
-      // topAlbumsAllTime may have been fetched with a lower limit — re-fetch with 500
       try {
         const big = await lfm('user.getTopAlbums', { period: 'overall', limit: 500 });
         nostalgiaSource = lfmArr(big.topalbums?.album);
@@ -2541,23 +2867,20 @@ async function loadGaps() {
       recent52wMap[albumKey(a)] = parseInt(a.playcount||0);
     }
 
-    // Score each album: historicalPlays × (1 − recentRatio)
-    // Since eligible albums have 0 recent plays, score = historicalPlays exactly,
-    // but formula is written in full for future extensibility
     const scored = nostalgiaSource
       .map(a => {
-        const allTimePlays   = parseInt(a.playcount||0);
-        const recent52wPlays = recent52wMap[albumKey(a)] || 0;
+        const allTimePlays    = parseInt(a.playcount||0);
+        const recent52wPlays  = recent52wMap[albumKey(a)] || 0;
         const historicalPlays = allTimePlays - recent52wPlays;
-        const recentRatio = allTimePlays > 0 ? recent52wPlays / allTimePlays : 0;
-        const score = historicalPlays * (1 - recentRatio);
+        const recentRatio     = allTimePlays > 0 ? recent52wPlays / allTimePlays : 0;
+        const score           = historicalPlays * (1 - recentRatio);
         return { a, allTimePlays, recent52wPlays, historicalPlays, score };
       })
       .filter(({ historicalPlays, recent52wPlays }) =>
         historicalPlays >= 20 && recent52wPlays === 0
       )
       .sort((x, y) => y.score - x.score)
-      .slice(0, 50); // top 50 draw pool
+      .slice(0, 50);
 
     _nostalgiaPool = await Promise.all(
       scored.map(async ({ a }) => {
@@ -2567,12 +2890,16 @@ async function loadGaps() {
       })
     );
 
-    // Pick first batch, seed the shown-set so More never repeats
     const firstBatch = [..._nostalgiaPool].sort(() => Math.random() - 0.5).slice(0, 5);
     _nostalgiaShown = new Set(firstBatch.map(a => `${a.artist}::${a.album}`));
     const nostalgiaAlbums = firstBatch;
 
-    // Fetch covers for unplayed/rarely played rows (using Last.fm album.getinfo)
+    // Build nostalgia key set for heard-not-owned exclusion
+    const nostalgiaKeySet = new Set(_nostalgiaPool.map(a =>
+      `${(a.artist||'').toLowerCase()}::${normaliseAlbumName(a.album||'').toLowerCase()}`
+    ));
+
+    // 4. Fetch covers for unplayed/rarely played rows
     const coverFetch = async (a) => {
       const url = await fetchCoverArt(a.artist||'', a.album||'');
       return { ...a, coverUrl: url || '' };
@@ -2582,9 +2909,36 @@ async function loadGaps() {
       Promise.all(rarelyPlayed.slice(0,30).map(coverFetch)),
     ]);
 
+    // Render the page skeleton with loading placeholders for recommendations
     document.getElementById('gaps-content').innerHTML = buildDiscoverGapsHTML(unplayedWithCovers, rareWithCovers, nostalgiaAlbums);
     renderDiscoverSelection();
     filterGaps();
+
+    // 5. Build taste profile (sequential, ~25 API calls)
+    showSyncBar('Building taste profile…', 5);
+    const tasteProfile = await buildTasteProfile();
+
+    // 6. Heard but not owned (cheap — no new API calls beyond source fetch)
+    showSyncBar('Finding heard-but-not-owned albums…', 47);
+    await buildHeardNotOwned(nostalgiaKeySet);
+    const heardBatch = _pickBatch(_heardNotOwnedPool, _heardNotOwnedShown);
+    const hoEl = document.getElementById('heard-not-owned-grid');
+    if (hoEl) hoEl.innerHTML = renderRecommendationItems(heardBatch, 'rec-badge-heard', 'Heard it');
+
+    // 7. New discoveries (genre + similar artist lookups)
+    await buildNewDiscoveries(tasteProfile);
+    const discBatch = _pickBatch(_discoveriesPool, _discoveriesShown);
+    const discEl = document.getElementById('new-discoveries-grid');
+    if (discEl) discEl.innerHTML = renderRecommendationItems(discBatch, 'rec-badge-new', 'New');
+
+    // Update taste tag pills in the recommendations header
+    const tasteTagsHtml = tasteProfile.tags.slice(0, 6).map(t =>
+      `<span class="rec-genre-tag">${escHtml(t.name)}</span>`
+    ).join('');
+    const recGenreEl = document.querySelector('#gaps-content .rec-genres');
+    if (recGenreEl && tasteTagsHtml) recGenreEl.innerHTML = tasteTagsHtml;
+
+    hideSyncBar('✓ Discover loaded');
   } catch(e) {
     console.error('Discover error:', e);
     document.getElementById('gaps-content').innerHTML = '<div style="padding:40px;color:var(--text3)">Could not load discover data: ' + escHtml(e.message) + '</div>';
