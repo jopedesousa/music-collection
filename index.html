@@ -2510,13 +2510,16 @@ function buildDiscoverGapsHTML(unplayed, rarelyPlayed, nostalgiaAlbums) {
 }
 
 let _nostalgiaPool = [];
-let _nostalgiaShown = new Set(); // keys shown in the current batch — excluded from next More click
+let _nostalgiaShown = new Set();
 
-// Recommendation pools
-let _heardNotOwnedPool = [];
+// Recommendation pools — genre-keyed maps: { genreName: [albums] }
+// genreOrder: taste-rank ordered array of genre names for round-robin picking
+let _heardNotOwnedPool = {};
 let _heardNotOwnedShown = new Set();
-let _discoveriesPool = [];
+let _heardNotOwnedGenreOrder = [];
+let _discoveriesPool = {};
 let _discoveriesShown = new Set();
+let _discoveriesGenreOrder = [];
 
 function renderNostalgiaItems(items) {
   if (!items.length) return '<div style="color:var(--text4);font-size:13px;padding:8px 0">Not enough historical data yet.</div>';
@@ -2579,16 +2582,51 @@ function _pickBatch(pool, shownSet, n = 5) {
   return picked;
 }
 
+// Genre-diverse batch: max 1 slot per genre, cycle through genres in taste-rank order.
+// pool: { genreName: [albums] }, genreOrder: [genreName, …] in taste rank
+function _pickGenreDiverseBatch(pool, shownSet, genreOrder, n = 5) {
+  // Check if any candidates remain across all genres
+  const totalRemaining = genreOrder.reduce((s, g) =>
+    s + (pool[g] || []).filter(a => !shownSet.has(`${a.artist}::${a.album}`)).length, 0);
+  if (totalRemaining < n) shownSet.clear(); // reset and allow repeats
+
+  const picked = [];
+  const usedKeys = new Set();
+
+  // Round-robin through genres: 1 slot each, cycling until we have n
+  let cycles = 0;
+  while (picked.length < n && cycles < genreOrder.length * n) {
+    for (const genre of genreOrder) {
+      if (picked.length >= n) break;
+      const bucket = pool[genre] || [];
+      const available = bucket.filter(a => {
+        const k = `${a.artist}::${a.album}`;
+        return !shownSet.has(k) && !usedKeys.has(k);
+      });
+      if (!available.length) continue;
+      // Pick randomly within this genre's bucket for variety
+      const pick = available[Math.floor(Math.random() * available.length)];
+      const k = `${pick.artist}::${pick.album}`;
+      picked.push(pick);
+      usedKeys.add(k);
+      shownSet.add(k);
+    }
+    cycles++;
+    if (cycles > genreOrder.length) break; // safety valve
+  }
+  return picked;
+}
+
 function refreshHeardNotOwned() {
-  if (!_heardNotOwnedPool.length) return;
-  const picked = _pickBatch(_heardNotOwnedPool, _heardNotOwnedShown);
+  if (!Object.keys(_heardNotOwnedPool).length) return;
+  const picked = _pickGenreDiverseBatch(_heardNotOwnedPool, _heardNotOwnedShown, _heardNotOwnedGenreOrder);
   const el = document.getElementById('heard-not-owned-grid');
   if (el) el.innerHTML = renderRecommendationItems(picked, 'rec-badge-heard', 'Heard it');
 }
 
 function refreshDiscoveries() {
-  if (!_discoveriesPool.length) return;
-  const picked = _pickBatch(_discoveriesPool, _discoveriesShown);
+  if (!Object.keys(_discoveriesPool).length) return;
+  const picked = _pickGenreDiverseBatch(_discoveriesPool, _discoveriesShown, _discoveriesGenreOrder);
   const el = document.getElementById('new-discoveries-grid');
   if (el) el.innerHTML = renderRecommendationItems(picked, 'rec-badge-new', 'New');
 }
@@ -2672,7 +2710,7 @@ async function buildTasteProfile() {
 }
 
 /* ─── HEARD BUT NOT OWNED ─── */
-async function buildHeardNotOwned(nostalgiaKeySet) {
+async function buildHeardNotOwned(nostalgiaKeySet, tasteProfile, candidateGenreMap) {
   // Source: all-time top albums (up to 500), min 5 plays
   let source = STATE.topAlbumsAllTime;
   if (source.length < 200) {
@@ -2691,19 +2729,39 @@ async function buildHeardNotOwned(nostalgiaKeySet) {
     const plays = parseInt(a.playcount || 0);
     if (plays < 5) return false;
     const k = albumKey(a);
-    // Exclude if in collection or already in nostalgia pool
     if (collectionKeys.has(k) || nostalgiaKeySet.has(k)) return false;
     return true;
-  }).slice(0, 50); // top 50 pool
+  }).slice(0, 50);
 
-  // Fetch covers
-  _heardNotOwnedPool = await Promise.all(candidates.map(async a => {
+  // Taste genre order (names in rank order)
+  const genreOrder = (tasteProfile?.tags || []).map(t => t.name);
+  const genreSet = new Set(genreOrder);
+
+  // Build genre-keyed pool
+  const pool = {};
+  genreOrder.forEach(g => pool[g] = []);
+  pool['other'] = [];
+
+  await Promise.all(candidates.map(async a => {
     const artist = a.artist?.name || a.artist || '';
     const album  = a.name || '';
+    const k = `${artist.toLowerCase()}::${normaliseAlbumName(album).toLowerCase()}`;
     const img = lfmArr(a.image).find(im => im.size === 'large')?.['#text']
              || await fetchCoverArt(artist, album);
-    return { artist, album, coverUrl: img || '', plays: parseInt(a.playcount || 0) };
+
+    // Assign to highest-weighted genre this album appears in (from discoveries candidateGenreMap)
+    const albumGenres = candidateGenreMap[k] || [];
+    let assignedGenre = 'other';
+    for (const g of genreOrder) { // iterate in taste-rank order = highest weight first
+      if (albumGenres.includes(g)) { assignedGenre = g; break; }
+    }
+
+    const entry = { artist, album, coverUrl: img || '', plays: parseInt(a.playcount || 0), genres: albumGenres.slice(0,2) };
+    (pool[assignedGenre] || pool['other']).push(entry);
   }));
+
+  _heardNotOwnedPool = pool;
+  _heardNotOwnedGenreOrder = [...genreOrder, 'other'].filter(g => pool[g]?.length);
   _heardNotOwnedShown = new Set();
 }
 
@@ -2711,34 +2769,52 @@ async function buildHeardNotOwned(nostalgiaKeySet) {
 async function buildNewDiscoveries(tasteProfile) {
   // Check cache
   const cached = cLoad('discoveries');
-  if (cached && !isStale('discoveries', 'discoveries') && cached.pool?.length) {
+  if (cached && !isStale('discoveries', 'discoveries') && cached.pool && Object.keys(cached.pool).length) {
     _discoveriesPool = cached.pool;
+    _discoveriesGenreOrder = cached.genreOrder || [];
     _discoveriesShown = new Set();
-    return;
+    // Rebuild candidateGenreMap from cached pool for buildHeardNotOwned
+    const cgm = {};
+    for (const [genre, items] of Object.entries(_discoveriesPool)) {
+      items.forEach(a => {
+        const k = `${a.artist.toLowerCase()}::${normaliseAlbumName(a.album).toLowerCase()}`;
+        if (!cgm[k]) cgm[k] = [];
+        if (!cgm[k].includes(genre)) cgm[k].push(genre);
+      });
+    }
+    return cgm;
   }
 
-  // Build sets for exclusion: all-time scrobbles + collection
+  // Build exclusion sets
   const scrobbledKeys = new Set(STATE.topAlbumsAllTime.map(albumKey));
   const collectionKeys = new Set(STATE.collection.map(a =>
     `${(a.artist||'').toLowerCase()}::${normaliseAlbumName(a.album||'').toLowerCase()}`
   ));
-  // Top artists set to detect "known" artists
   const knownArtistNames = new Set(STATE.topArtists.slice(0, 100).map(a => (a.name||'').toLowerCase()));
 
-  const topTags  = tasteProfile.tags.slice(0, 8);
+  const topTags    = tasteProfile.tags.slice(0, 8);
   const topArtists = STATE.topArtists.slice(0, 10);
 
-  const candidateMap = {}; // key -> { artist, album, score, genres }
+  // genreRank: genre name -> index (0 = highest weight)
+  const genreRank = {};
+  topTags.forEach((t, i) => { genreRank[t.name] = i; });
 
-  function addCandidate(artist, album, score, genres) {
+  // candidateMap: key -> { artist, album, bestGenre, genres[] }
+  // bestGenre = the highest-weighted genre this album appeared in
+  const candidateMap = {};
+
+  function addCandidate(artist, album, genre) {
     const k = `${artist.toLowerCase()}::${normaliseAlbumName(album).toLowerCase()}`;
     if (scrobbledKeys.has(k) || collectionKeys.has(k)) return;
     if (!candidateMap[k]) {
-      candidateMap[k] = { artist, album, score, genres: [...genres] };
+      candidateMap[k] = { artist, album, bestGenre: genre, genres: genre ? [genre] : [] };
     } else {
-      // Accumulate score from multiple signals; merge genre hints
-      candidateMap[k].score += score;
-      genres.forEach(g => { if (!candidateMap[k].genres.includes(g)) candidateMap[k].genres.push(g); });
+      // Track all genres for display purposes
+      if (genre && !candidateMap[k].genres.includes(genre)) candidateMap[k].genres.push(genre);
+      // Update bestGenre if this genre ranks higher (lower index = higher weight)
+      const currentRank = genreRank[candidateMap[k].bestGenre] ?? Infinity;
+      const newRank     = genreRank[genre] ?? Infinity;
+      if (newRank < currentRank) candidateMap[k].bestGenre = genre;
     }
   }
 
@@ -2752,20 +2828,18 @@ async function buildNewDiscoveries(tasteProfile) {
     try {
       const tagData = await lfm('tag.getTopAlbums', { tag: tag.name, limit: 50 });
       const albums = lfmArr(tagData?.topalbums?.album);
-      albums.forEach((a, i) => {
+      albums.forEach(a => {
         const artist = a.artist?.name || a.artist || '';
         const album  = a.name || '';
         if (!artist || !album) return;
-        // Score: tag weight × position weight (higher ranked albums score more)
-        const score = tag.weight * (1 / (i + 1));
-        addCandidate(artist, album, score, [tag.name]);
+        addCandidate(artist, album, tag.name);
       });
     } catch(e) {}
     await sleep(100);
   }
 
-  // --- Signal 2: similar artists via artist.getSimilar ---
-  const novelArtistAlbums = {}; // artist -> [albums]
+  // --- Signal 2: similar artists ---
+  const novelArtistAlbums = {};
   for (const artist of topArtists) {
     showSyncBar(`Finding artists similar to ${artist.name}…`, 45 + Math.round(35 * step / totalSteps));
     step++;
@@ -2774,7 +2848,6 @@ async function buildNewDiscoveries(tasteProfile) {
       const simArtists = lfmArr(simData?.similarartists?.artist)
         .filter(sa => !knownArtistNames.has((sa.name||'').toLowerCase()))
         .slice(0, 20);
-
       for (const sa of simArtists) {
         if (!novelArtistAlbums[sa.name]) {
           novelArtistAlbums[sa.name] = { match: parseFloat(sa.match || 0) };
@@ -2784,49 +2857,63 @@ async function buildNewDiscoveries(tasteProfile) {
     await sleep(100);
   }
 
-  // Fetch top albums for up to 30 novel similar artists
   const novelArtistList = Object.entries(novelArtistAlbums)
     .sort((a, b) => b[1].match - a[1].match)
     .slice(0, 30)
     .map(([name, meta]) => ({ name, match: meta.match }));
 
-  for (const sa of novelArtistList) {
-    showSyncBar(`Getting albums by ${sa.name}…`, 80 + Math.round(15 * novelArtistList.indexOf(sa) / novelArtistList.length));
+  for (let i = 0; i < novelArtistList.length; i++) {
+    const sa = novelArtistList[i];
+    showSyncBar(`Getting albums by ${sa.name}…`, 80 + Math.round(15 * i / novelArtistList.length));
     try {
       const albData = await lfm('artist.getTopAlbums', { artist: sa.name, limit: 5 });
       const albums = lfmArr(albData?.topalbums?.album);
-      albums.forEach((a, i) => {
+      albums.forEach(a => {
         const album = a.name || '';
         if (!album) return;
-        // Score: similarity match × position weight
-        const score = sa.match * (1 / (i + 1)) * 0.5; // scale down vs genre signal
-        addCandidate(sa.name, album, score, []);
+        // No genre tag for similar-artist signal — null genre goes to 'other' bucket
+        addCandidate(sa.name, album, null);
       });
     } catch(e) {}
     await sleep(100);
   }
 
-  // Sort candidates by score, take top 50 as pool, fetch covers
-  const sorted = Object.values(candidateMap)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 50);
+  // Build candidateGenreMap for buildHeardNotOwned to use
+  const candidateGenreMap = {};
+  for (const [k, c] of Object.entries(candidateMap)) {
+    candidateGenreMap[k] = c.genres;
+  }
+
+  // Organise into genre-keyed pool: each album goes into its bestGenre bucket
+  const genreOrder = [...topTags.map(t => t.name), 'other'];
+  const pool = {};
+  genreOrder.forEach(g => pool[g] = []);
 
   showSyncBar('Fetching covers for discoveries…', 95);
-  const poolWithCovers = await Promise.all(sorted.map(async c => {
+
+  await Promise.all(Object.values(candidateMap).map(async c => {
+    const genre = c.bestGenre || 'other';
     const img = await fetchCoverArt(c.artist, c.album);
-    return { ...c, coverUrl: img || '' };
+    const entry = { artist: c.artist, album: c.album, coverUrl: img || '', genres: c.genres.slice(0, 2) };
+    (pool[genre] || pool['other']).push(entry);
   }));
 
-  _discoveriesPool = poolWithCovers;
+  const activeGenreOrder = genreOrder.filter(g => pool[g]?.length);
+  _discoveriesPool = pool;
+  _discoveriesGenreOrder = activeGenreOrder;
   _discoveriesShown = new Set();
 
-  // Cache pool (without covers as they may be large, but they're in COVER_CACHE already)
   try {
     cSave('discoveries', {
-      pool: poolWithCovers.map(c => ({ ...c, coverUrl: '' })), // don't cache img URLs
+      pool: Object.fromEntries(Object.entries(pool).map(([g, items]) =>
+        [g, items.map(c => ({ ...c, coverUrl: '' }))]
+      )),
+      genreOrder: activeGenreOrder,
       lastUpdated: Date.now()
     });
   } catch(e) {}
+
+  return candidateGenreMap;
 }
 
 async function loadGaps() {
@@ -2918,18 +3005,18 @@ async function loadGaps() {
     showSyncBar('Building taste profile…', 5);
     const tasteProfile = await buildTasteProfile();
 
-    // 6. Heard but not owned (cheap — no new API calls beyond source fetch)
-    showSyncBar('Finding heard-but-not-owned albums…', 47);
-    await buildHeardNotOwned(nostalgiaKeySet);
-    const heardBatch = _pickBatch(_heardNotOwnedPool, _heardNotOwnedShown);
-    const hoEl = document.getElementById('heard-not-owned-grid');
-    if (hoEl) hoEl.innerHTML = renderRecommendationItems(heardBatch, 'rec-badge-heard', 'Heard it');
-
-    // 7. New discoveries (genre + similar artist lookups)
-    await buildNewDiscoveries(tasteProfile);
-    const discBatch = _pickBatch(_discoveriesPool, _discoveriesShown);
+    // 7. New discoveries (genre + similar artist lookups) — returns candidateGenreMap
+    const candidateGenreMap = await buildNewDiscoveries(tasteProfile);
+    const discBatch = _pickGenreDiverseBatch(_discoveriesPool, _discoveriesShown, _discoveriesGenreOrder);
     const discEl = document.getElementById('new-discoveries-grid');
     if (discEl) discEl.innerHTML = renderRecommendationItems(discBatch, 'rec-badge-new', 'New');
+
+    // 6. Heard but not owned — uses candidateGenreMap for genre assignment
+    showSyncBar('Finding heard-but-not-owned albums…', 47);
+    await buildHeardNotOwned(nostalgiaKeySet, tasteProfile, candidateGenreMap);
+    const heardBatch = _pickGenreDiverseBatch(_heardNotOwnedPool, _heardNotOwnedShown, _heardNotOwnedGenreOrder);
+    const hoEl = document.getElementById('heard-not-owned-grid');
+    if (hoEl) hoEl.innerHTML = renderRecommendationItems(heardBatch, 'rec-badge-heard', 'Heard it');
 
     // Update taste tag pills in the recommendations header
     const tasteTagsHtml = tasteProfile.tags.slice(0, 6).map(t =>
