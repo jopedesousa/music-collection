@@ -784,7 +784,7 @@ canvas { max-height: 220px !important; }
     <button class="btn-primary" onclick="initDashboard()">Open Dashboard →</button>
     <div id="setup-error"></div>
   </div>
-  <div style="font-size:11px;color:var(--text4);letter-spacing:1px;text-transform:uppercase">v1.4.0</div>
+  <div style="font-size:11px;color:var(--text4);letter-spacing:1px;text-transform:uppercase">v1.4.1</div>
 </div>
 
 <!-- ─── DASHBOARD ─── -->
@@ -1269,6 +1269,12 @@ function refreshCurrentPage() {
     try { localStorage.removeItem(cacheKey('taste')); } catch(e) {}
     try { localStorage.removeItem(cacheKey('discoveries')); } catch(e) {}
     STATE.tasteProfile = null;
+    _discoveriesPool = {};
+    _discoveriesShown = new Set();
+    _discoveriesGenreOrder = [];
+    _heardNotOwnedPool = {};
+    _heardNotOwnedShown = new Set();
+    _heardNotOwnedGenreOrder = [];
     loadGaps();
   }
 }
@@ -2582,38 +2588,53 @@ function _pickBatch(pool, shownSet, n = 5) {
   return picked;
 }
 
-// Genre-diverse batch: max 1 slot per genre, cycle through genres in taste-rank order.
+// Genre-diverse batch: max 1 slot per genre per pass, cycle through genres in taste-rank order.
 // pool: { genreName: [albums] }, genreOrder: [genreName, …] in taste rank
 function _pickGenreDiverseBatch(pool, shownSet, genreOrder, n = 5) {
-  // Check if any candidates remain across all genres
-  const totalRemaining = genreOrder.reduce((s, g) =>
-    s + (pool[g] || []).filter(a => !shownSet.has(`${a.artist}::${a.album}`)).length, 0);
-  if (totalRemaining < n) shownSet.clear(); // reset and allow repeats
+  // Count unshown per genre
+  function unshownInGenre(g) {
+    return (pool[g] || []).filter(a => !shownSet.has(`${a.artist}::${a.album}`));
+  }
+
+  // If too few candidates remain across all genres, reset shownSet
+  const totalRemaining = genreOrder.reduce((s, g) => s + unshownInGenre(g).length, 0);
+  if (totalRemaining < n) shownSet.clear();
 
   const picked = [];
   const usedKeys = new Set();
 
-  // Round-robin through genres: 1 slot each, cycling until we have n
-  let cycles = 0;
-  while (picked.length < n && cycles < genreOrder.length * n) {
-    for (const genre of genreOrder) {
-      if (picked.length >= n) break;
-      const bucket = pool[genre] || [];
-      const available = bucket.filter(a => {
+  // First pass: one slot per genre (strict diversity)
+  for (const genre of genreOrder) {
+    if (picked.length >= n) break;
+    const available = (pool[genre] || []).filter(a => {
+      const k = `${a.artist}::${a.album}`;
+      return !shownSet.has(k) && !usedKeys.has(k);
+    });
+    if (!available.length) continue;
+    const pick = available[Math.floor(Math.random() * available.length)];
+    const k = `${pick.artist}::${pick.album}`;
+    picked.push(pick);
+    usedKeys.add(k);
+    shownSet.add(k);
+  }
+
+  // Second pass: fill remaining slots from any genre (if some genres were exhausted)
+  if (picked.length < n) {
+    const allAvailable = genreOrder.flatMap(g =>
+      (pool[g] || []).filter(a => {
         const k = `${a.artist}::${a.album}`;
         return !shownSet.has(k) && !usedKeys.has(k);
-      });
-      if (!available.length) continue;
-      // Pick randomly within this genre's bucket for variety
-      const pick = available[Math.floor(Math.random() * available.length)];
-      const k = `${pick.artist}::${pick.album}`;
-      picked.push(pick);
+      })
+    );
+    const extras = allAvailable.sort(() => Math.random() - 0.5).slice(0, n - picked.length);
+    extras.forEach(a => {
+      const k = `${a.artist}::${a.album}`;
+      picked.push(a);
       usedKeys.add(k);
       shownSet.add(k);
-    }
-    cycles++;
-    if (cycles > genreOrder.length) break; // safety valve
+    });
   }
+
   return picked;
 }
 
@@ -2767,15 +2788,24 @@ async function buildHeardNotOwned(nostalgiaKeySet, tasteProfile, candidateGenreM
 
 /* ─── NEW DISCOVERIES ─── */
 async function buildNewDiscoveries(tasteProfile) {
-  // Check cache
+  // Check cache — covers are NOT cached (too large), so always re-fetch them on cache hit
   const cached = cLoad('discoveries');
   if (cached && !isStale('discoveries', 'discoveries') && cached.pool && Object.keys(cached.pool).length) {
-    _discoveriesPool = cached.pool;
+    // Re-fetch covers for cached pool entries
+    showSyncBar('Fetching covers…', 90);
+    const poolWithCovers = {};
+    await Promise.all(Object.entries(cached.pool).map(async ([genre, items]) => {
+      poolWithCovers[genre] = await Promise.all(items.map(async c => ({
+        ...c,
+        coverUrl: await fetchCoverArt(c.artist, c.album) || ''
+      })));
+    }));
+    _discoveriesPool = poolWithCovers;
     _discoveriesGenreOrder = cached.genreOrder || [];
     _discoveriesShown = new Set();
     // Rebuild candidateGenreMap from cached pool for buildHeardNotOwned
     const cgm = {};
-    for (const [genre, items] of Object.entries(_discoveriesPool)) {
+    for (const [genre, items] of Object.entries(poolWithCovers)) {
       items.forEach(a => {
         const k = `${a.artist.toLowerCase()}::${normaliseAlbumName(a.album).toLowerCase()}`;
         if (!cgm[k]) cgm[k] = [];
