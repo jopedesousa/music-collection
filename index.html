@@ -1104,10 +1104,15 @@ async function loadSnapshot() {
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return res.json();
 }
+// scrobbles after the snapshot (optional; the page works without it)
+const RECENT_URL = 'recent-2026.json';
+async function loadRecent() {
+  try { const r = await fetch(RECENT_URL); return r.ok ? await r.json() : null; } catch (e) { return null; }
+}
 
 const SNAPINFO = new Map();   // key -> { cdn, mbid }
 
-function buildIndex(snap) {
+function buildIndex(snap, recent) {
   const weeks = snap.weeklyChartList.map(w => ({ from: +w.from, to: +w.to, key: w.from + '_' + w.to }));
   const albums = new Map(), artists = new Map();
   for (const w of weeks) {
@@ -1131,6 +1136,24 @@ function buildIndex(snap) {
       a.plays += p; a.byYear[y] = (a.byYear[y] || 0) + p;
     }
   }
+  const yearly = { ...(snap.yearlyScrobbles || {}) };
+  for (const y of Object.keys(yearly)) yearly[y] = +yearly[y] || 0;
+  // recent scrobbles: everything after the snapshot (one row per play: [uts, artist, album])
+  for (const [t, artist, album] of (recent?.scrobbles || [])) {
+    const d = new Date(t * 1000), y = d.getUTCFullYear();
+    yearly[y] = (yearly[y] || 0) + 1;
+    const ak = keyOf(artist, album || '');
+    if (album) {
+      let a = albums.get(keyOf(artist, album));
+      if (!a) { a = { key: keyOf(artist, album), artist, name: album, names: {}, plays: 0, first: t, last: t, byYear: {}, mbid: '' }; albums.set(a.key, a); }
+      a.plays++; a.byYear[y] = (a.byYear[y] || 0) + 1; a.names[album] = (a.names[album] || 0) + 1;
+      if (t < a.first) a.first = t; if (t > a.last) a.last = t;
+    }
+    const nk = normArtist(artist);
+    let ar = artists.get(nk);
+    if (!ar) { ar = { key: nk, name: artist, plays: 0, byYear: {} }; artists.set(nk, ar); }
+    ar.plays++; ar.byYear[y] = (ar.byYear[y] || 0) + 1;
+  }
   for (const a of albums.values()) {                  // display name = most-played spelling
     let best = a.name, bp = -1;
     for (const [n, p] of Object.entries(a.names)) if (p > bp) { bp = p; best = n; }
@@ -1142,7 +1165,6 @@ function buildIndex(snap) {
     const k = keyOf(t.artist, t.name);
     SNAPINFO.set(k, { ...(SNAPINFO.get(k) || {}), cdn: t.image });
   }
-  const yearly = snap.yearlyScrobbles || {};
   const years = Object.keys(yearly).map(Number).filter(y => yearly[y] > 0).sort((a, b) => a - b);
   return { weeks, albums, artists, years, yearly };
 }
@@ -1364,7 +1386,7 @@ function renderHome() {
   $('stat-total-scrobbles').textContent = fmtNum(total);
   $('stat-since').textContent = idx.years[0];
   $('stat-artists').textContent = fmtNum(idx.artists.size);
-  $('home-subtitle').textContent = `Listening data from ${idx.years[0]} to the end of ${SNAP_YEAR} · snapshot taken ${fmtDay(Date.parse(snap.meta.generatedAt) / 1000)}`;
+  $('home-subtitle').textContent = `Listening data from ${idx.years[0]} to ${fmtDay(SNAP_END)}`;
 }
 function setHomeYear(y) { STATE.homeYear = +y; renderYearShelves(); }
 function renderYearShelves() {
@@ -1755,7 +1777,7 @@ function renderCollection() {
 function updateCollectionHeader() {
   if (!STATE.collectionReady) return;
   const n = STATE.collection.length, m = STATE.collection.filter(a => a.listen).length;
-  $('collection-subtitle').textContent = `${fmtNum(n)} albums · ${fmtNum(m)} with listening data (${Math.round(100 * m / (n || 1))}%) · listening data to ${SNAP_YEAR}` + (STATE.collectionError ? ` · ⚠ ${STATE.collectionError}` : '');
+  $('collection-subtitle').textContent = `${fmtNum(n)} albums · ${fmtNum(m)} with listening data (${Math.round(100 * m / (n || 1))}%) · listening data to ${fmtDay(SNAP_END)}` + (STATE.collectionError ? ` · ⚠ ${STATE.collectionError}` : '');
   const nm = STATE.nearMisses ? STATE.nearMisses.length : 0;
   $('matches-link').textContent = nm ? `Review ${fmtNum(nm)} near-matches →` : 'Matches →';
   $('stat-collection').textContent = fmtNum(n);
@@ -2085,7 +2107,7 @@ function renderStats() {
   const artists = [...idx.artists.values()].map(a => ({ a, p: sum(a) })).filter(x => x.p > 0).sort((x, y) => y.p - x.p);
   const albums = [...idx.albums.values()].map(a => ({ a, p: sum(a) })).filter(x => x.p > 0).sort((x, y) => y.p - x.p);
   const total = years.reduce((s, y) => s + (idx.yearly[y] || 0), 0);
-  $('stats-subtitle').textContent = `From your Last.fm snapshot — listening data to the end of ${SNAP_YEAR}`;
+  $('stats-subtitle').textContent = `From your Last.fm history — listening data to ${fmtDay(SNAP_END)}`;
   $('stats-cards').innerHTML = `
     <div class="stat-card"><div class="stat-card-val">${fmtNum(total)}</div><div class="stat-card-label">Scrobbles</div><div class="stat-card-sub">${escHtml(label)}${years.length > 1 ? ` · avg ${fmtNum(Math.round(total / years.length))}/yr` : ''}</div></div>
     <div class="stat-card"><div class="stat-card-val">${fmtNum(artists.length)}</div><div class="stat-card-label">Artists</div><div class="stat-card-sub">${fmtNum(albums.length)} albums</div></div>
@@ -2309,12 +2331,13 @@ function showFatal(msg) {
     <input type="file" accept=".json,application/json" id="snap-file"></div>`;
   $('snap-file').onchange = async e => { try { start(JSON.parse(await e.target.files[0].text())); } catch (err) { alert('That file could not be read: ' + err.message); } };
 }
-function start(snap) {
+function start(snap, recent) {
   STATE.snap = snap;
-  STATE.idx = buildIndex(snap);
-  SNAP_YEAR = snap.meta?.fetchedUpToYear || STATE.idx.years[STATE.idx.years.length - 1];
-  SNAP_END = Date.UTC(SNAP_YEAR, 11, 31, 23, 59, 59) / 1000;
-  $('snap-note').innerHTML = `<div>Listening data to <b>31 Dec ${SNAP_YEAR}</b></div><div class="when"><span class="ver">${VERSION}</span> · snapshot ${fmtDay(Date.parse(snap.meta.generatedAt) / 1000)}</div>`;
+  STATE.idx = buildIndex(snap, recent);
+  const last = recent?.meta?.through_uts;
+  SNAP_END = last || Date.UTC(snap.meta?.fetchedUpToYear || STATE.idx.years[STATE.idx.years.length - 1], 11, 31, 23, 59, 59) / 1000;
+  SNAP_YEAR = new Date(SNAP_END * 1000).getUTCFullYear();
+  $('snap-note').innerHTML = `<div>Listening data to <b>${fmtDay(SNAP_END)}</b></div><div class="when"><span class="ver">${VERSION}</span></div>`;
   renderHome();
   if (STATE.collectionReady) onCollectionReady();
   STATE._snapReady = true;
@@ -2332,10 +2355,12 @@ window.addEventListener('DOMContentLoaded', async () => {
   const coversP = loadPrebuiltCovers();
   const csvP = loadCollection().catch(e => { STATE.collectionError = e.message; });
   let snap = null, err = null;
+  const recentP = loadRecent();
   try { snap = await loadSnapshot(); } catch (e) { err = e; }
+  const recent = await recentP;
   await coversP;
   if (err) { showFatal(err.message); }
-  else start(snap);
+  else start(snap, recent);
   await csvP;
   STATE.collectionReady = true;
   if (STATE.idx) onCollectionReady();
